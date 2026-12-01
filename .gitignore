@@ -1,0 +1,12 @@
+/App/
+/App-*/
+/Preview-v*.png
+/bin/
+/obj/
+/.scratch/
+/.vs/
+*.user
+*.zip
+*.log
+adbkey*
+devices.json
