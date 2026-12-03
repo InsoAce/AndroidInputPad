@@ -4,10 +4,10 @@ using System.Runtime.InteropServices;
 
 namespace AndroidInputPad;
 
-internal sealed class InputRouter : IDisposable
+internal sealed class InputRouter : IDisposable, IMessageFilter
 {
     private readonly Control pad;
-    private readonly Form? wheelOwner;
+    private readonly Form? owner;
     private readonly ScrcpySession session;
     private readonly System.Windows.Forms.Timer pointerTimer = new() { Interval = 16 };
     private readonly HookProcedure mouseProcedure;
@@ -18,6 +18,8 @@ internal sealed class InputRouter : IDisposable
     private readonly HashSet<byte> phoneKeys = [];
     private IntPtr mouseHook;
     private IntPtr keyboardHook;
+    private bool refreshKeyboardHook;
+    private long keyboardHookInstalledAt;
     private Point? lastPoint;
     private Point? lastSent;
     private long positionSentAt;
@@ -33,7 +35,7 @@ internal sealed class InputRouter : IDisposable
     public InputRouter(Control pad, ScrcpySession session)
     {
         this.pad = pad;
-        wheelOwner = pad.FindForm();
+        owner = pad.FindForm();
         this.session = session;
         mouseProcedure = MouseHook;
         keyboardProcedure = KeyboardHook;
@@ -46,9 +48,11 @@ internal sealed class InputRouter : IDisposable
             keyboardHook = SetWindowsHookEx(13, keyboardProcedure, module, 0); // WH_KEYBOARD_LL
             if (keyboardHook == IntPtr.Zero)
                 throw new Win32Exception();
+            keyboardHookInstalledAt = Environment.TickCount64;
+            Application.AddMessageFilter(this);
             pad.MouseWheel += OnWindowWheel;
-            if (wheelOwner is not null)
-                wheelOwner.MouseWheel += OnWindowWheel;
+            if (owner is not null)
+                owner.MouseWheel += OnWindowWheel;
             pointerTimer.Tick += (_, _) => UpdateTarget();
             pointerTimer.Start();
         }
@@ -76,6 +80,13 @@ internal sealed class InputRouter : IDisposable
             hideAt = 0;
             session.TrySendPointer(PointerAction.Hide, Point.Empty);
         }
+
+        if (refreshKeyboardHook)
+        {
+            refreshKeyboardHook = false;
+            if (Active)
+                ReinstallKeyboardHook();
+        }
     }
 
     private bool UpdateTarget(Point point)
@@ -88,6 +99,7 @@ internal sealed class InputRouter : IDisposable
             pad.Invalidate();
             if (inside)
             {
+                refreshKeyboardHook = true;
                 lastPoint = point;
                 hideAt = 0;
                 SendPosition(Normalize(pad.PointToClient(point), pad.ClientSize), phoneButtons);
@@ -274,16 +286,60 @@ internal sealed class InputRouter : IDisposable
         if (code == 0)
         {
             var input = Marshal.PtrToStructure<KeyboardInput>(data);
-            byte key = HidProtocol.KeyUsage(input.ScanCode, input.VirtualKey, (input.Flags & 1) != 0);
-            if (key != 0)
-            {
-                bool inside = UpdateTarget(Cursor.Position);
-                bool down = message.ToInt32() is 0x0100 or 0x0104; // WM_KEYDOWN / WM_SYSKEYDOWN
-                if (HandleKey(key, down, inside))
-                    return (IntPtr)1;
-            }
+            bool down = message.ToInt32() is 0x0100 or 0x0104; // WM_KEYDOWN / WM_SYSKEYDOWN
+            if (RouteKey(input.VirtualKey, input.ScanCode, (input.Flags & 1) != 0, down))
+                return (IntPtr)1;
         }
         return CallNextHookEx(IntPtr.Zero, code, message, data);
+    }
+
+    public bool PreFilterMessage(ref Message message)
+    {
+        if (message.Msg is not (0x0100 or 0x0101 or 0x0104 or 0x0105) ||
+            owner is not { IsHandleCreated: true } ||
+            (message.HWnd != owner.Handle && !IsChild(owner.Handle, message.HWnd)))
+            return false;
+
+        // A key consumed by the low-level hook does not reach the window's message queue.
+        uint flags = unchecked((uint)message.LParam.ToInt64());
+        bool down = message.Msg is 0x0100 or 0x0104;
+        bool handled = RouteKey((uint)message.WParam.ToInt64(), (flags >> 16) & 0xFF,
+            (flags & (1u << 24)) != 0, down, freshPress: down && (flags & (1u << 30)) == 0);
+        if (handled && Active && Environment.TickCount64 - keyboardHookInstalledAt >= 1000)
+            refreshKeyboardHook = true;
+        return handled;
+    }
+
+    private bool RouteKey(uint virtualKey, uint scan, bool extended, bool down, bool freshPress = false)
+    {
+        if (scan == 0)
+        {
+            uint mapped = MapVirtualKey(virtualKey, 4); // MAPVK_VK_TO_VSC_EX
+            scan = mapped & 0xFF;
+            extended |= (mapped >> 8) == 0xE0;
+        }
+        byte key = HidProtocol.KeyUsage(scan, virtualKey, extended);
+        if (key == 0)
+            return false;
+
+        bool inside = UpdateTarget(Cursor.Position);
+        if (freshPress)
+        {
+            // The Windows message marks a new press even if an earlier release was missed.
+            HandleKey(key, down: false, inside);
+        }
+        return HandleKey(key, down, inside);
+    }
+
+    private void ReinstallKeyboardHook()
+    {
+        keyboardHookInstalledAt = Environment.TickCount64;
+        // Windows may silently remove a timed-out hook. Install the replacement before removing the old one.
+        IntPtr replacement = SetWindowsHookEx(13, keyboardProcedure, GetModuleHandle(null), 0);
+        if (replacement == IntPtr.Zero)
+            return;
+        UnhookWindowsHookEx(keyboardHook);
+        keyboardHook = replacement;
     }
 
     private bool HandleKey(byte key, bool down, bool inside)
@@ -344,9 +400,10 @@ internal sealed class InputRouter : IDisposable
     public void Dispose()
     {
         pointerTimer.Dispose();
+        Application.RemoveMessageFilter(this);
         pad.MouseWheel -= OnWindowWheel;
-        if (wheelOwner is not null)
-            wheelOwner.MouseWheel -= OnWindowWheel;
+        if (owner is not null)
+            owner.MouseWheel -= OnWindowWheel;
         if (Active && lastSent is Point current)
             session.TrySendPointer(PointerAction.Leave, current);
         session.TrySendPointer(PointerAction.Hide, Point.Empty);
@@ -397,6 +454,13 @@ internal sealed class InputRouter : IDisposable
 
     [DllImport("user32.dll")]
     private static extern IntPtr WindowFromPoint(Point point);
+
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool IsChild(IntPtr parent, IntPtr window);
+
+    [DllImport("user32.dll", EntryPoint = "MapVirtualKeyW")]
+    private static extern uint MapVirtualKey(uint code, uint mapType);
 
     [DllImport("kernel32.dll", EntryPoint = "GetModuleHandleW", CharSet = CharSet.Unicode)]
     private static extern IntPtr GetModuleHandle(string? module);
