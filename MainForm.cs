@@ -21,9 +21,11 @@ internal sealed class MainForm : Form
         Text = "开始控制", Dock = DockStyle.Fill, Margin = Padding.Empty, Symbol = DeskTheme.ButtonSymbol.Start
     };
     private readonly DeskTheme.ActionButton manage = new() { Text = "管理", Dock = DockStyle.Fill, Margin = Padding.Empty };
+    private readonly DeskTheme.ActionButton settings = new() { Text = "设置", Dock = DockStyle.Fill, Margin = new Padding(5, 0, 0, 0) };
     private readonly DeskTheme.ConnectionBadge badge = new() { Dock = DockStyle.Fill, Margin = new Padding(0, 8, 0, 8) };
     private readonly DeviceBook deviceBook;
     private readonly WindowPreferences preferences;
+    private InputPreferences inputPreferences;
     private readonly ToolTip hints = new();
     private readonly DeskTheme.Toggle playAudio = new()
     {
@@ -46,6 +48,17 @@ internal sealed class MainForm : Form
         ForeColor = DeskTheme.Muted, Margin = Padding.Empty, AccessibleName = "连接详情"
     };
     private readonly PadSurface pad = new() { Dock = DockStyle.Fill, TabStop = false };
+    private readonly TableLayoutPanel layout;
+    private readonly TableLayoutPanel header;
+    private readonly Label headline;
+    private readonly TableLayoutPanel deviceRow;
+    private readonly TableLayoutPanel deviceButtons;
+    private readonly TableLayoutPanel sound;
+    private readonly TableLayoutPanel commands;
+    private bool compactLayout;
+    private bool landscape;
+    private Size? portraitSize;
+    private Size? landscapeSize;
     private readonly System.Windows.Forms.Timer targetTimer = new() { Interval = 100 };
     private readonly CancellationTokenSource lifetime = new();
     private ScrcpySession? session;
@@ -64,6 +77,7 @@ internal sealed class MainForm : Form
     internal MainForm(WindowPreferences preferences, DeviceBook deviceBook)
     {
         this.preferences = preferences;
+        inputPreferences = preferences.ReadInput();
         this.deviceBook = deviceBook;
         Text = "Android Input Pad";
         AutoScaleDimensions = new SizeF(96, 96);
@@ -76,7 +90,7 @@ internal sealed class MainForm : Form
         DeskTheme.Apply(this);
         connect.Font = new Font(Font.FontFamily, 10F, FontStyle.Bold);
 
-        var layout = new TableLayoutPanel
+        layout = new TableLayoutPanel
         {
             Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 6, Padding = new Padding(19, 12, 19, 11)
         };
@@ -88,38 +102,47 @@ internal sealed class MainForm : Form
         layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 44));
         layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 25));
 
-        var header = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2, RowCount = 1, Margin = new Padding(0, 0, 0, 4) };
+        header = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2, RowCount = 1, Margin = new Padding(0, 0, 0, 4) };
         header.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
         header.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 100));
-        header.Controls.Add(new Label
+        headline = new Label
         {
             Text = "Input Pad", Dock = DockStyle.Fill, Margin = Padding.Empty,
             TextAlign = ContentAlignment.MiddleLeft, Font = new Font("Segoe UI Semibold", 20F), AutoEllipsis = true
-        }, 0, 0);
+        };
+        header.Controls.Add(headline, 0, 0);
         header.Controls.Add(badge, 1, 0);
 
-        var deviceRow = new TableLayoutPanel
+        deviceRow = new TableLayoutPanel
         {
-            Dock = DockStyle.Fill, ColumnCount = 3, RowCount = 1, Margin = new Padding(0, 1, 0, 9)
+            Dock = DockStyle.Fill, ColumnCount = 2, RowCount = 2, Margin = new Padding(0, 1, 0, 9)
         };
         deviceRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        deviceRow.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 53));
-        deviceRow.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 50));
+        deviceRow.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 156));
+        deviceRow.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+        deviceRow.RowStyles.Add(new RowStyle(SizeType.Absolute, 0));
+        deviceButtons = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 3, RowCount = 1, Margin = Padding.Empty };
+        for (int column = 0; column < 3; column++)
+            deviceButtons.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f / 3));
+        deviceButtons.Controls.Add(refresh, 0, 0);
+        deviceButtons.Controls.Add(manage, 1, 0);
+        deviceButtons.Controls.Add(settings, 2, 0);
         deviceRow.Controls.Add(devices, 0, 0);
-        deviceRow.Controls.Add(refresh, 1, 0);
-        deviceRow.Controls.Add(manage, 2, 0);
+        deviceRow.Controls.Add(deviceButtons, 1, 0);
         devices.DrawItem += DrawDevice;
-        var sound = new TableLayoutPanel
+        sound = new TableLayoutPanel
         {
-            Dock = DockStyle.Fill, ColumnCount = 3, RowCount = 1, Margin = new Padding(0, 0, 0, 4)
+            Dock = DockStyle.Fill, ColumnCount = 3, RowCount = 2, Margin = new Padding(0, 0, 0, 4)
         };
         sound.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        sound.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+        sound.RowStyles.Add(new RowStyle(SizeType.Absolute, 0));
         sound.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
         sound.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
         sound.Controls.Add(playAudio, 0, 0);
         sound.Controls.Add(audioStatus, 1, 0);
         sound.Controls.Add(pinWindow, 2, 0);
-        var commands = new TableLayoutPanel
+        commands = new TableLayoutPanel
         {
             Dock = DockStyle.Fill, ColumnCount = 2, RowCount = 1, Margin = Padding.Empty
         };
@@ -136,11 +159,13 @@ internal sealed class MainForm : Form
         layout.Controls.Add(commands, 0, 4);
         layout.Controls.Add(status, 0, 5);
         Controls.Add(layout);
+        ClientSizeChanged += (_, _) => UpdateCompactLayout();
 
         devices.SelectedIndexChanged += (_, _) => UpdateButtons();
         refresh.Click += (_, _) => StartWork(() => RefreshDevicesAsync());
         wifi.Click += (_, _) => ConnectWifi();
         manage.Click += (_, _) => OpenDeviceManager();
+        settings.Click += (_, _) => OpenSettings();
         pinWindow.CheckedChanged += (_, _) => ChangeTopMost();
         connect.Click += (_, _) =>
         {
@@ -155,6 +180,8 @@ internal sealed class MainForm : Form
         Shown += (_, _) => StartWork(InitializeAsync);
         targetTimer.Tick += (_, _) =>
         {
+            if (session is { Ready: true } current)
+                UpdatePhoneOrientation(current.Display);
             UpdateAudioStatus();
             UpdateConnectionStatus();
         };
@@ -197,20 +224,104 @@ internal sealed class MainForm : Form
         base.OnLoad(e);
         var work = UpdateMinimumSize();
         Size = new Size(Math.Min(Width, work.Width), Math.Min(Height, work.Height));
+        UpdateCompactLayout();
     }
 
     protected override void OnDpiChanged(DpiChangedEventArgs e)
     {
         base.OnDpiChanged(e);
         UpdateMinimumSize();
+        UpdateCompactLayout(force: true);
     }
 
     private Rectangle UpdateMinimumSize()
     {
         Rectangle work = Screen.FromControl(this).WorkingArea;
-        Size minimum = SizeFromClientSize(LogicalToDeviceUnits(new Size(300, 391)));
+        Size minimum = SizeFromClientSize(LogicalToDeviceUnits(new Size(landscape && inputPreferences.AutoRotate ? 300 : 160, 391)));
         MinimumSize = new Size(Math.Min(minimum.Width, work.Width), Math.Min(minimum.Height, work.Height));
         return work;
+    }
+
+    private void UpdateCompactLayout(bool force = false)
+    {
+        bool compact = ClientSize.Width < LogicalToDeviceUnits(290);
+        if (!force && compact == compactLayout)
+            return;
+        compactLayout = compact;
+
+        layout.SuspendLayout();
+        deviceRow.SuspendLayout();
+        sound.SuspendLayout();
+        try
+        {
+            int sidePadding = LogicalToDeviceUnits(compact ? 9 : 19);
+            layout.Padding = new Padding(sidePadding, LogicalToDeviceUnits(12), sidePadding, LogicalToDeviceUnits(11));
+            layout.RowStyles[0].Height = LogicalToDeviceUnits(compact ? 28 : 52);
+            int buttonRowHeight = compact ? LogicalToDeviceUnits(31) : 0;
+            layout.RowStyles[1].Height = compact
+                ? LogicalToDeviceUnits(40) + deviceRow.Margin.Vertical + buttonRowHeight
+                : LogicalToDeviceUnits(46);
+            layout.RowStyles[3].Height = LogicalToDeviceUnits(compact ? 53 : 34);
+            layout.RowStyles[4].Height = LogicalToDeviceUnits(compact ? 36 : 44);
+            layout.RowStyles[5].Height = LogicalToDeviceUnits(compact ? 21 : 25);
+            headline.Visible = !compact;
+            int badgeInset = compact ? 0 : LogicalToDeviceUnits(8);
+            badge.Margin = new Padding(0, badgeInset, 0, badgeInset);
+
+            deviceRow.ColumnStyles[1].Width = compact ? 0 : LogicalToDeviceUnits(156);
+            deviceRow.RowStyles[1].Height = buttonRowHeight;
+            deviceRow.SetCellPosition(deviceButtons, new TableLayoutPanelCellPosition(compact ? 0 : 1, compact ? 1 : 0));
+            deviceRow.SetColumnSpan(deviceButtons, compact ? 2 : 1);
+            deviceRow.SetColumnSpan(devices, compact ? 2 : 1);
+
+            sound.ColumnStyles[2].SizeType = compact ? SizeType.Absolute : SizeType.AutoSize;
+            sound.ColumnStyles[2].Width = 0;
+            sound.RowStyles[1].Height = compact ? LogicalToDeviceUnits(24) : 0;
+            sound.SetCellPosition(pinWindow, new TableLayoutPanelCellPosition(compact ? 0 : 2, compact ? 1 : 0));
+            sound.SetColumnSpan(pinWindow, compact ? 2 : 1);
+            commands.ColumnStyles[0].Width = compact ? 54 : 62;
+            commands.ColumnStyles[1].Width = compact ? 46 : 38;
+            wifi.Symbol = compact ? DeskTheme.ButtonSymbol.None : DeskTheme.ButtonSymbol.Scan;
+            UpdateConnectSymbol();
+        }
+        finally
+        {
+            sound.ResumeLayout();
+            deviceRow.ResumeLayout();
+            layout.ResumeLayout();
+        }
+    }
+
+    private void UpdatePhoneOrientation(DisplayGeometry display)
+    {
+        bool next = display.Width > display.Height;
+        if (!inputPreferences.AutoRotate || next == landscape || WindowState != FormWindowState.Normal)
+            return;
+
+        // Remember each shape separately so a rotation restores the user's previous size.
+        Size Logical(Size pixels) => new((int)Math.Round(pixels.Width * 96d / DeviceDpi),
+            (int)Math.Round(pixels.Height * 96d / DeviceDpi));
+        Size current = Logical(ClientSize);
+        Size surface = Logical(pad.Size);
+        if (landscape)
+            landscapeSize = current;
+        else
+            portraitSize = current;
+
+        landscape = next;
+        int wideHeight = Math.Max(391, surface.Width + current.Height - surface.Height);
+        Size desired = next
+            ? landscapeSize ?? new Size(surface.Height + 38, wideHeight)
+            : portraitSize ?? new Size(376, 682);
+        if (next)
+            desired.Width = Math.Max(desired.Width, desired.Height + 48);
+        Rectangle work = UpdateMinimumSize();
+        Size outer = SizeFromClientSize(LogicalToDeviceUnits(desired));
+        int width = Math.Clamp(outer.Width, MinimumSize.Width, work.Width);
+        int height = Math.Clamp(outer.Height, MinimumSize.Height, work.Height);
+        Bounds = new Rectangle(Math.Clamp(Left, work.Left, work.Right - width),
+            Math.Clamp(Top, work.Top, work.Bottom - height), width, height);
+        router?.UpdateTarget();
     }
 
     private void StartWork(Func<Task> action)
@@ -345,7 +456,8 @@ internal sealed class MainForm : Form
         {
             if (!connection.Ready)
                 throw new IOException(await connection.Completion ?? "手机的控制连接已断开。");
-            router = new InputRouter(pad, connection);
+            connection.MouseShortcuts = inputPreferences.Mouse;
+            router = new InputRouter(pad, connection, inputPreferences.SendMode, SetStatus);
         }
         catch
         {
@@ -356,6 +468,7 @@ internal sealed class MainForm : Form
         session = connection;
         sessionDevice = device;
         connectedAt = Environment.TickCount64;
+        UpdatePhoneOrientation(connection.Display);
         router.UpdateTarget();
         UpdateAudioStatus();
         hints.SetToolTip(status, null);
@@ -438,6 +551,38 @@ internal sealed class MainForm : Form
             reconnect = null;
             UpdateButtons();
         }
+    }
+
+    private void OpenSettings()
+    {
+        using var dialog = new SettingsDialog(inputPreferences, Font) { TopMost = TopMost };
+        if (dialog.ShowDialog(this) != DialogResult.OK)
+            return;
+        try
+        {
+            SaveInputPreferences(dialog.Selected);
+            SetStatus("设置已保存");
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        {
+            ShowDetails(error.Message);
+        }
+    }
+
+    private void SaveInputPreferences(InputPreferences value)
+    {
+        preferences.SaveInput(value);
+        bool rotationChanged = value.AutoRotate != inputPreferences.AutoRotate;
+        inputPreferences = value;
+        router?.SetKeyboardSendMode(value.SendMode);
+        if (session is not null)
+            session.MouseShortcuts = value.Mouse;
+        if (!rotationChanged)
+            return;
+
+        if (session is { Ready: true } current)
+            UpdatePhoneOrientation(current.Display);
+        UpdateMinimumSize();
     }
 
     private void OpenDeviceManager()
@@ -528,10 +673,13 @@ internal sealed class MainForm : Form
         connect.Enabled = !closing && (reconnect is not null ||
             !busy && (session is not null || devices.SelectedItem is Adb.Device { State: "device" }));
         connect.Text = reconnect is not null ? "取消重连" : session is null ? "开始控制" : "停止控制";
-        connect.Symbol = reconnect is not null || session is not null ? DeskTheme.ButtonSymbol.Stop : DeskTheme.ButtonSymbol.Start;
+        UpdateConnectSymbol();
         wifi.Emphasized = wifi.Enabled && !connect.Enabled;
         UpdateConnectionStatus();
     }
+
+    private void UpdateConnectSymbol() => connect.Symbol = compactLayout ? DeskTheme.ButtonSymbol.None :
+        reconnect is not null || session is not null ? DeskTheme.ButtonSymbol.Stop : DeskTheme.ButtonSymbol.Start;
 
     private void UpdateAudioStatus()
     {

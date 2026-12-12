@@ -9,6 +9,9 @@ internal sealed class InputRouter : IDisposable, IMessageFilter
     private readonly Control pad;
     private readonly Form? owner;
     private readonly ScrcpySession session;
+    private readonly Action<string>? sendStatus;
+    private KeyboardSendMode sendMode;
+    private CancellationTokenSource? pendingSend;
     private readonly System.Windows.Forms.Timer pointerTimer = new() { Interval = 16 };
     private readonly HookProcedure mouseProcedure;
     private readonly HookProcedure keyboardProcedure;
@@ -32,11 +35,14 @@ internal sealed class InputRouter : IDisposable, IMessageFilter
 
     public bool Active { get; private set; }
 
-    public InputRouter(Control pad, ScrcpySession session)
+    public InputRouter(Control pad, ScrcpySession session, KeyboardSendMode sendMode = KeyboardSendMode.Native,
+        Action<string>? sendStatus = null)
     {
         this.pad = pad;
         owner = pad.FindForm();
         this.session = session;
+        this.sendMode = sendMode;
+        this.sendStatus = sendStatus;
         mouseProcedure = MouseHook;
         keyboardProcedure = KeyboardHook;
         try
@@ -189,6 +195,8 @@ internal sealed class InputRouter : IDisposable, IMessageFilter
         int total = remainder + delta;
         const int ticksPerStep = 120;
         int steps = total / ticksPerStep;
+        if (steps != 0)
+            CancelPendingSend();
         if (steps != 0 && !session.TrySendPointer(PointerAction.Scroll,
             Normalize(pad.PointToClient(point), pad.ClientSize),
             wheel: horizontal ? 0 : steps, horizontalWheel: horizontal ? steps : 0))
@@ -273,6 +281,7 @@ internal sealed class InputRouter : IDisposable, IMessageFilter
             localButtons |= button;
             return false;
         }
+        CancelPendingSend();
         byte next = (byte)(phoneButtons | button);
         if (!SendPosition(Normalize(pad.PointToClient(point), pad.ClientSize), next))
             return false;
@@ -366,6 +375,14 @@ internal sealed class InputRouter : IDisposable, IMessageFilter
             localKeys.Add(key);
             return false;
         }
+        CancelPendingSend();
+        if (IsSendShortcut(sendMode, key, phoneKeys))
+        {
+            capturedKeys.Add(key);
+            pendingSend = new CancellationTokenSource();
+            _ = SendEditorAsync(pendingSend);
+            return true;
+        }
         if (scroll != 0 && !phoneKeys.Any(usage => usage >= 0xE0) && session.TryScrollWithArrow(scroll))
         {
             capturedKeys.Add(key);
@@ -382,8 +399,54 @@ internal sealed class InputRouter : IDisposable, IMessageFilter
         return false;
     }
 
+    public void SetKeyboardSendMode(KeyboardSendMode value)
+    {
+        CancelPendingSend();
+        sendMode = value;
+    }
+
+    internal static bool IsSendShortcut(KeyboardSendMode mode, byte key, HashSet<byte> keys)
+    {
+        if (mode == KeyboardSendMode.Native || key is not (0x28 or 0x58) ||
+            keys.Any(usage => usage >= 0xE0 && usage is not (0xE1 or 0xE5)))
+            return false;
+        bool shift = keys.Contains(0xE1) || keys.Contains(0xE5);
+        return shift ? mode == KeyboardSendMode.ShiftEnter : mode == KeyboardSendMode.Enter;
+    }
+
+    private async Task SendEditorAsync(CancellationTokenSource request)
+    {
+        try
+        {
+            sendStatus?.Invoke("正在查找手机输入框的发送按钮…");
+            bool activated = await session.SendFocusedEditorAsync(request.Token);
+            if (!request.IsCancellationRequested)
+                sendStatus?.Invoke(activated ? "已点击手机发送按钮" : "未找到可用的发送按钮 · 请在手机上发送");
+        }
+        catch (OperationCanceledException) when (request.IsCancellationRequested) { }
+        catch (Exception error) when (error is IOException or OperationCanceledException or Win32Exception or ObjectDisposedException)
+        {
+            if (!request.IsCancellationRequested)
+                sendStatus?.Invoke("手机未确认发送操作");
+        }
+        finally
+        {
+            if (pendingSend == request)
+                pendingSend = null;
+            request.Dispose();
+        }
+    }
+
+    private void CancelPendingSend()
+    {
+        var request = pendingSend;
+        pendingSend = null;
+        request?.Cancel();
+    }
+
     private void ReleasePhoneInput()
     {
+        CancelPendingSend();
         scrollKeys.Clear();
         if (phoneKeys.Count > 0)
         {

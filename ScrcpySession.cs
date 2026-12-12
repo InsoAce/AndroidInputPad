@@ -28,6 +28,8 @@ internal sealed class ScrcpySession
     private ScrollGesture? activeScroll;
     private int douyinArrowScroll;
     private byte pointerButtons;
+    private byte navigationActions;
+    public MouseShortcuts MouseShortcuts { get; set; } = MouseShortcuts.Default;
     private readonly CursorMailbox cursor = new();
     private string? stopReason;
 
@@ -36,6 +38,7 @@ internal sealed class ScrcpySession
     public PhoneAudioState AudioState => (PhoneAudioState)Volatile.Read(ref audioState);
     public bool CursorReady => Volatile.Read(ref cursorReady) != 0;
     public string? CursorFault => Volatile.Read(ref cursorFault);
+    public DisplayGeometry Display => Volatile.Read(ref geometry);
 
     private ScrcpySession(string serial, string id, string port, string remoteJar, TcpClient socket, Process server,
         TcpClient? audioSocket, DisplayPipe display, ConcurrentQueue<string> serverOutput)
@@ -160,6 +163,33 @@ internal sealed class ScrcpySession
         return false;
     }
 
+    public async Task<bool> SendFocusedEditorAsync(CancellationToken token)
+    {
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token, stopped.Token);
+        deadline.CancelAfter(TimeSpan.FromSeconds(5));
+        token = deadline.Token;
+        var current = Volatile.Read(ref geometry);
+        var size = new Size(current.Width, current.Height);
+        const string focus = "dumpsys window | grep -m1 'mCurrentFocus=Window'";
+        string original = await Adb.RunAsync(["-s", serial, "shell", focus], token).ConfigureAwait(false);
+        if (string.IsNullOrWhiteSpace(original))
+            return false;
+
+        string file = $"/data/local/tmp/android-input-pad-editor-{Guid.NewGuid():N}.xml";
+        string hierarchy = await Adb.RunAsync(["-s", serial, "shell",
+            $"trap 'rm -f {file}' EXIT; uiautomator dump {file} >/dev/null && cat {file}"], token).ConfigureAwait(false);
+        if (EditorSendTarget.Find(hierarchy, size, original) is not Point pixel)
+            return false;
+        if (await Adb.RunAsync(["-s", serial, "shell", focus], token).ConfigureAwait(false) != original ||
+            current != Volatile.Read(ref geometry) || (Volatile.Read(ref pointerButtons) & 1) != 0)
+            return false;
+
+        token.ThrowIfCancellationRequested();
+        Point target = InputRouter.Normalize(pixel, size);
+        return TrySend([.. HidProtocol.TouchInput(target, current.Rotation, contact: true),
+            .. HidProtocol.TouchInput(target, current.Rotation, contact: false)]);
+    }
+
     public bool TrySendPointer(PointerAction action, Point position, byte buttons = 0, int wheel = 0,
         int horizontalWheel = 0)
     {
@@ -201,8 +231,10 @@ internal sealed class ScrcpySession
             outgoing.Writer.TryWrite(new ControlOutput(HidProtocol.TouchInput(position, rotation, contact: true), null));
         }
 
-        if (((previous ^ next) & 0x1E) != 0 && !TrySend(HidProtocol.NavigationInput(next)))
+        byte actions = MouseShortcuts.Map(next);
+        if (actions != navigationActions && !TrySend(HidProtocol.NavigationInput(actions)))
             return false;
+        navigationActions = actions;
         pointerButtons = next;
         return true;
     }
